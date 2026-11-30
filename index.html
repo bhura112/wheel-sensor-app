@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Wheel Sensor</title>
+<meta name="theme-color" content="#0f1720">
+<style>
+:root {
+  --bg: #f4f6f8; --card: #ffffff; --ink: #17202a; --muted: #6b7785; --line: #e2e6ea;
+  --accent: #1f6feb; --ok: #1a7f37; --watch: #9a6700; --alert: #bc4c00; --alarm: #cf222e;
+  --x: #1f6feb; --y: #1a7f37; --z: #cf222e;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0f1720; --card: #17212b; --ink: #e6edf3; --muted: #8b98a5; --line: #27323d;
+          --accent: #58a6ff; --ok: #3fb950; --watch: #d29922; --alert: #f0883e; --alarm: #f85149;
+          --x: #58a6ff; --y: #3fb950; --z: #f85149; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+       font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+header { position: sticky; top: 0; z-index: 5; background: var(--card); border-bottom: 1px solid var(--line);
+         padding: calc(env(safe-area-inset-top) + 10px) 16px 10px; display: flex; gap: 10px; align-items: center; }
+header h1 { font-size: 17px; margin: 0; flex: 1; }
+button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--ink);
+         border-radius: 8px; padding: 7px 12px; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:disabled { opacity: .5; }
+main { padding: 12px 16px 40px; max-width: 980px; margin: 0 auto; }
+.note { color: var(--muted); font-size: 13px; margin: 6px 0 12px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; margin-bottom: 14px; overflow: hidden; }
+.card-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.card-head .name { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.on { background: var(--ok); } .dot.wait { background: var(--watch); }
+.badge { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 10px; color: #fff; background: var(--muted); }
+.h-normal { background: var(--ok); } .h-watch { background: var(--watch); } .h-alert { background: var(--alert); } .h-alarm { background: var(--alarm); }
+.tabs { display: flex; gap: 4px; padding: 8px 10px 0; overflow-x: auto; }
+.tabs button { border: none; border-radius: 8px 8px 0 0; padding: 6px 10px; color: var(--muted); background: transparent; white-space: nowrap; }
+.tabs button.act { color: var(--ink); background: var(--bg); font-weight: 600; }
+.pane { padding: 12px 14px; background: var(--bg); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.kv { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.kv .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
+.kv .v { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.kv .v small { font-size: 12px; font-weight: 400; color: var(--muted); }
+h3 { font-size: 13px; margin: 14px 0 6px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+h3:first-child { margin-top: 0; }
+canvas { width: 100%; height: 220px; display: block; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+.legend span { margin-right: 10px; font-size: 12px; }
+.log { font: 12px/1.35 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all;
+       max-height: 300px; overflow: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+.empty { text-align: center; color: var(--muted); padding: 40px 10px; }
+.err { color: var(--alarm); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Wheel Sensor</h1>
+  <button id="add" class="primary">+ Add sensor</button>
+</header>
+<main>
+  <div id="support" class="note"></div>
+  <div id="list"><div class="empty">No sensor yet. Tap <b>+ Add sensor</b>, pick a <b>wheel_sns</b> device.<br>
+  Each sensor is picked once; after that the app reconnects to it by itself whenever it wakes up.</div></div>
+</main>
+
+<script>
+"use strict";
+/* ---- protocol (docs/h7_blefe_link.md, ble_proto.h) ----------------------- */
+const SVC = "7f3a9c2e-84b1-4d6f-a825-c09e71b43f62";
+const KIND_SPEC = { 1: "X", 2: "Y", 3: "Z" }, KIND_RECORDS = 0x10;
+const BIN_HZ = 0.9765625;
+const CMD = { spectrum: 0x01, keepAwake: 0x02, release: 0x03, status: 0x04 };
+
+/* ---- payload v3 decoder (same tables as docs/chirpstack_codec.js) -------- */
+const EPOCH_2000_MS = Date.UTC(2000, 0, 1);
+const STREAM = { 1: "system", 2: "gps", 5: "vibration", 6: "shock", 7: "imu", 8: "spectrum" };
+const VIB_HEALTH = ["normal", "watch", "alert", "alarm"];
+const SENS_BITS = ["adxl382", "h3lis331", "ism330", "stts22h", "max17260", "se050",
+                   "supercap", "gps", "flash", "fram", "vib_selftest", "clock_fixed"];
+const COMMON = { 3: ["dtpt", 1, "time"] };
+const FIELDS = {
+  1: { 1: ["flags", 1, "flags"], 2: ["wake", 1, "wake"], 11: ["fail_cnt", 1],
+       12: ["batt_mv", 1], 13: ["batt_soc_pct", 10], 14: ["temp_board_c", 100],
+       15: ["batt_used_mah", 1], 16: ["supercap_v", 1000, "scap"], 17: ["sensors", 1, "sens"],
+       18: ["fw_ver", 1, "fw"], 19: ["link_rssi_dbm", 1], 20: ["link_snr_db", 1],
+       21: ["link_dr", 1], 22: ["link_txp_dbm", 1], 23: ["link_tries", 1] },
+  2: { 4: ["dtft", 1, "time"], 5: ["latitude", 1e6], 6: ["longitude", 1e6],
+       7: ["altitude_m", 1], 8: ["speed_kmh", 10], 9: ["sats", 1], 10: ["hdop", 10] },
+  5: { 16: ["vib_flags", 1, "vibflags"], 17: ["rms_x_g", 1000], 18: ["rms_y_g", 1000],
+       19: ["rms_z_g", 1000], 20: ["peak_g", 1000], 21: ["crest", 10], 22: ["kurtosis", 100],
+       23: ["env_kurtosis", 100], 24: ["peak_freq_hz", 10], 25: ["peak_amp_g", 1000],
+       26: ["env_bpfo_g", 10000], 27: ["env_bpfi_g", 10000], 28: ["flat_index", 100],
+       29: ["segments", 1], 30: ["kurtosis_max", 100] },
+  6: { 16: ["hi_peak_g", 1000], 17: ["shocks", 1], 18: ["hi_samples", 1] },
+  7: { 16: ["acc_x_g", 1000], 17: ["acc_y_g", 1000], 18: ["acc_z_g", 1000],
+       19: ["gyro_peak_dps", 10], 20: ["imu_temp_c", 100], 21: ["imu_samples", 1] },
+  8: { 16: ["band_scheme", 1], 17: ["bands", 1, "bands"] }
+};
+const WAKE = ["power_on", "ext_rtc_alarm", "h7_standby"];
+
+function rd(b, o, type) {
+  switch (type) {
+    case 0: return { v: b[o], n: 1 };
+    case 1: return { v: (b[o] << 24) >> 24, n: 1 };
+    case 2: return { v: b[o] | (b[o + 1] << 8), n: 2 };
+    case 3: return { v: ((b[o] | (b[o + 1] << 8)) << 16) >> 16, n: 2 };
+    case 4: return { v: (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0, n: 4 };
+    case 5: return { v: b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24), n: 4 };
+    case 6: { const len = b[o]; return { v: b.slice(o + 1, o + 1 + len), n: 1 + len }; }
+    default: return null;
+  }
+}
+function decode(port, b) {
+  const d = { port, stream: STREAM[port] || ("port" + port) };
+  if (b[0] !== 3) { d.error = "version " + b[0]; return d; }
+  const map = FIELDS[port] || {};
+  let o = 1;
+  while (o < b.length) {
+    const tag = b[o++], type = tag >> 5, id = tag & 0x1F;
+    const r = rd(b, o, type);
+    if (r === null || o + r.n > b.length) { d.error = "bad field at byte " + (o - 1); break; }
+    o += r.n;
+    const def = map[id] || COMMON[id];
+    if (!def) { d["f" + id] = r.v; continue; }
+    const name = def[0], v = (type === 6) ? r.v : r.v / def[1];
+    switch (def[2]) {
+      case "time": d[name] = r.v ? new Date(EPOCH_2000_MS + r.v * 1000) : null; break;
+      case "scap": d.supercap_v = r.v ? v : null; break;
+      case "fw": d.fw_ver = "V" + Math.floor(r.v / 100) + "." + String(r.v % 100).padStart(2, "0"); break;
+      case "sens": d.sensors = {}; SENS_BITS.forEach((s, k) => d.sensors[s] = (r.v & (1 << k)) !== 0); break;
+      case "flags": d.gps_fix = !!(r.v & 1); d.time_valid = !!(r.v & 2); d.ext_rtc_ok = !!(r.v & 4); d.late = !!(r.v & 8); break;
+      case "vibflags": d.vib_valid = !!(r.v & 1); d.vib_online = !!(r.v & 2); d.speed_used = !!(r.v & 4);
+                       d.wheel_flat = !!(r.v & 8); d.health = VIB_HEALTH[(r.v >> 4) & 3]; d.capture_restarted = !!(r.v & 64); break;
+      case "wake": d.wake = WAKE[r.v] || ("unknown_" + r.v); break;
+      case "bands": d.band_db = Array.from(r.v, c => c === 0 ? null : c / 2 - 100);
+                    d.band_lo_hz = d.band_db.map((_, j) => 5 * Math.pow(1950 / 5, j / d.band_db.length)); break;
+      default: d[name] = v;
+    }
+  }
+  return d;
+}
+function crc16(b, crc = 0xFFFF) {
+  for (const x of b) { crc ^= x << 8; for (let i = 0; i < 8; i++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF; }
+  return crc;
+}
+
+/* ---- sensors ------------------------------------------------------------- */
+const sensors = new Map();          // device.id -> sensor
+const $ = (s, el = document) => el.querySelector(s);
+const fmt = (v, d = 2, unit = "") => (v === null || v === undefined || Number.isNaN(v)) ? "–" :
+  (typeof v === "number" ? v.toFixed(d) : v) + (unit ? "<small> " + unit + "</small>" : "");
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+function addSensor(device) {
+  if (sensors.has(device.id)) { const s = sensors.get(device.id); if (!s.connected) connect(s); return; }
+  const s = { device, id: device.id, name: device.name || "wheel_sns", connected: false, conn: null,
+              ctrl: null, data: null, status: null, rec: {}, spec: {}, bulk: {}, hist: [], log: [],
+              tab: "overview", adv: null, last: null };
+  sensors.set(device.id, s);
+  device.addEventListener("gattserverdisconnected", () => { s.connected = false; log(s, "disconnected"); render(s); retry(s); });
+  if (device.watchAdvertisements) {
+    device.addEventListener("advertisementreceived", e => { const m = e.manufacturerData && e.manufacturerData.get(0xFFFF);
+      if (m) { s.adv = parseAdv(new Uint8Array(m.buffer)); render(s); } if (!s.connected) connect(s); });
+    device.watchAdvertisements().catch(() => {});
+  }
+  if ($(".empty")) $("#list").innerHTML = "";
+  const el = document.createElement("div"); el.className = "card"; el.id = "c" + cssId(s.id);
+  $("#list").appendChild(el); s.el = el;
+  render(s); connect(s);
+}
+const cssId = id => id.replace(/[^a-zA-Z0-9]/g, "_");
+function parseAdv(b) {
+  if (b.length < 8 || b[0] !== 1) return null;
+  const dv = new DataView(b.buffer, b.byteOffset);
+  return { valid: !!(b[1] & 1), online: !!(b[1] & 2), flat: !!(b[1] & 8), health: VIB_HEALTH[(b[1] >> 4) & 3],
+           rms_g: dv.getUint16(2, true) / 1000, kurt: dv.getUint16(4, true) / 100, fail: dv.getUint16(6, true) };
+}
+function log(s, msg) {
+  s.log.unshift(new Date().toLocaleTimeString() + "  " + msg);
+  if (s.log.length > 200) s.log.pop();
+}
+
+async function connect(s) {
+  if (s.connecting || s.connected) return;
+  s.connecting = true; render(s);
+  try {
+    const server = await s.device.gatt.connect();
+    const svc = await server.getPrimaryService(SVC);
+    const chars = await svc.getCharacteristics();
+    for (const c of chars) {
+      const p = c.properties;
+      if (p.write || p.writeWithoutResponse) s.ctrl = c;
+      else if (p.read) s.status = c;
+      else if (p.notify) s.data = c;
+    }
+    s.data.addEventListener("characteristicvaluechanged", e => onData(s, new Uint8Array(e.target.value.buffer)));
+    s.status.addEventListener("characteristicvaluechanged", e => onStatus(s, new Uint8Array(e.target.value.buffer)));
+    await s.status.startNotifications();
+    onStatus(s, new Uint8Array((await s.status.readValue()).buffer));
+    s.bulk = {};
+    await s.data.startNotifications();             // the sensor now pushes records + spectra by itself
+    s.connected = true; s.retries = 0;
+    log(s, "connected, waiting for the cycle data");
+  } catch (e) {
+    log(s, "connect failed: " + e.message);
+    retry(s);
+  } finally { s.connecting = false; render(s); }
+}
+function retry(s) {
+  if (s.removed || s.retryTimer) return;
+  s.retries = (s.retries || 0) + 1;
+  const ms = Math.min(15000, 2000 * s.retries);  // the sensor sleeps between cycles: keep trying
+  s.retryTimer = setTimeout(() => { s.retryTimer = null; if (!s.connected) connect(s); }, ms);
+  render(s);
+}
+async function send(s, bytes) {
+  if (!s.connected || !s.ctrl) return;
+  try { await s.ctrl.writeValue(new Uint8Array(bytes)); log(s, "command " + bytes.map(x => x.toString(16).padStart(2, "0")).join(" ")); }
+  catch (e) { log(s, "command failed: " + e.message); }
+  render(s);
+}
+
+function onStatus(s, b) {
+  if (b.length > 1) { s.rec[5] = decode(5, b); s.last = new Date(); render(s); }
+}
+function onData(s, b) {
+  const kind = b[0], xfer = b[1] | (b[2] << 8);
+  const off = (b[3] | (b[4] << 8) | (b[5] << 16) | (b[6] << 24)) >>> 0;
+  let t = s.bulk[kind];
+  if (!t || t.xfer !== xfer) t = s.bulk[kind] = { xfer, parts: [], got: 0 };
+  if (off !== 0xFFFFFFFF) { t.parts.push([off, b.slice(7)]); t.got += b.length - 7; render(s, true); return; }
+  const total = (b[7] | (b[8] << 8) | (b[9] << 16) | (b[10] << 24)) >>> 0, crc = b[11] | (b[12] << 8);
+  t.parts.sort((a, c) => a[0] - c[0]);
+  const blob = new Uint8Array(total); let n = 0;
+  for (const [o, p] of t.parts) { if (o + p.length <= total) { blob.set(p, o); n += p.length; } }
+  const ok = n === total && crc16(blob) === crc;
+  delete s.bulk[kind];
+  log(s, `bulk kind ${kind}: ${total} bytes, crc ${ok ? "ok" : "BAD"}`);
+  if (!ok) { render(s); return; }
+  if (kind === KIND_RECORDS) onRecords(s, blob);
+  else if (KIND_SPEC[kind]) s.spec[KIND_SPEC[kind]] = new Float32Array(blob.buffer.slice(0));
+  s.last = new Date(); render(s);
+}
+function onRecords(s, b) {
+  let o = 0; const ports = [];
+  while (o + 2 <= b.length) {
+    const port = b[o], len = b[o + 1];
+    if (o + 2 + len > b.length) break;
+    s.rec[port] = decode(port, b.slice(o + 2, o + 2 + len)); ports.push(port); o += 2 + len;
+  }
+  const v = s.rec[5] || {}, sy = s.rec[1] || {};
+  s.hist.push({ t: v.dtpt || new Date(), rms: v.rms_z_g, kurt: v.kurtosis, peak: v.peak_g,
+                batt: sy.batt_mv, soc: sy.batt_soc_pct, temp: sy.temp_board_c, health: v.health });
+  if (s.hist.length > 500) s.hist.shift();
+  log(s, "cycle records: FPorts " + ports.join(", "));
+}
+
+/* ---- charts (canvas, no libraries) --------------------------------------- */
+function canvasCtx(cv) {
+  const r = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = w * r; cv.height = h * r;
+  const g = cv.getContext("2d"); g.scale(r, r); g.clearRect(0, 0, w, h);
+  g.font = "11px -apple-system, sans-serif"; return { g, w, h };
+}
+function axes(g, w, h, x0, x1, y0, y1, xl, yl, logX) {
+  const L = 44, R = 8, T = 8, B = 24;
+  g.strokeStyle = css("--line"); g.fillStyle = css("--muted"); g.lineWidth = 1;
+  const X = v => L + (logX ? Math.log(v / x0) / Math.log(x1 / x0) : (v - x0) / (x1 - x0)) * (w - L - R);
+  const Y = v => T + (1 - (v - y0) / (y1 - y0)) * (h - T - B);
+  for (let i = 0; i <= 4; i++) { const v = y0 + (y1 - y0) * i / 4, y = Y(v);
+    g.beginPath(); g.moveTo(L, y); g.lineTo(w - R, y); g.stroke(); g.fillText(yl(v), 2, y + 4); }
+  const ticks = logX ? [5, 10, 20, 50, 100, 200, 500, 1000, 2000].filter(v => v >= x0 && v <= x1)
+                     : [0, 1, 2, 3, 4].map(i => x0 + (x1 - x0) * i / 4);
+  for (const v of ticks) { const x = X(v); g.fillText(xl(v), x - 10, h - 6); }
+  return { X, Y, L, R, T, B };
+}
+function lineChart(cv, series, opt) {
+  const { g, w, h } = canvasCtx(cv);
+  let y0 = Infinity, y1 = -Infinity;
+  for (const s of series) for (const p of s.pts) { if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; }
+  if (!isFinite(y0)) { g.fillStyle = css("--muted"); g.fillText("no data yet", w / 2 - 30, h / 2); return; }
+  if (y1 - y0 < 1e-9) { y1 += 1; y0 -= 1; }
+  const pad = (y1 - y0) * 0.08; y0 -= pad; y1 += pad;
+  const a = axes(g, w, h, opt.x0, opt.x1, y0, y1, opt.xl, opt.yl, opt.logX);
+  for (const s of series) {
+    g.strokeStyle = s.color; g.lineWidth = 1.5; g.beginPath(); let first = true;
+    for (const p of s.pts) { if (p[0] < opt.x0 || p[0] > opt.x1) continue;
+      const x = a.X(p[0]), y = a.Y(p[1]); if (first) { g.moveTo(x, y); first = false; } else g.lineTo(x, y); }
+    g.stroke();
+  }
+}
+function barChart(cv, vals, labels, color) {
+  const { g, w, h } = canvasCtx(cv);
+  const v = vals.filter(x => x !== null);
+  if (!v.length) { g.fillStyle = css("--muted"); g.fillText("no data yet", w / 2 - 30, h / 2); return; }
+  let y0 = Math.min(...v) - 3, y1 = Math.max(...v) + 3;
+  const a = axes(g, w, h, 0, vals.length, y0, y1, i => labels[Math.min(labels.length - 1, Math.round(i))] || "", x => x.toFixed(0), false);
+  const bw = (w - a.L - a.R) / vals.length;
+  g.fillStyle = color;
+  vals.forEach((x, i) => { if (x === null) return; const y = a.Y(x); g.fillRect(a.L + i * bw + 1, y, Math.max(1, bw - 2), a.Y(y0) - y); });
+}
+
+/* ---- rendering ----------------------------------------------------------- */
+const kv = (k, v) => `<div class="kv"><div class="k">${k}</div><div class="v">${v}</div></div>`;
+function render(s, light) {
+  if (!s.el) return;
+  if (light && s.tab !== "overview") { updateProgress(s); return; }
+  const v = s.rec[5] || {}, health = v.health || (s.adv && s.adv.health);
+  const state = s.connected ? "on" : (s.connecting || s.retryTimer ? "wait" : "");
+  const stTxt = s.connected ? "connected" : (s.connecting ? "connecting…" : (s.retryTimer ? "waiting for the sensor to wake" : "offline"));
+  s.el.innerHTML = `
+  <div class="card-head"><span class="dot ${state}"></span>
+    <span class="name">${s.name} <small style="color:var(--muted)">${stTxt}</small></span>
+    ${health ? `<span class="badge h-${health}">${health}</span>` : ""}
+    <button data-a="remove" title="Remove">✕</button></div>
+  <div class="tabs">${["overview", "vibration", "spectrum", "trend", "system", "log"].map(t =>
+    `<button data-tab="${t}" class="${s.tab === t ? "act" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div>
+  <div class="pane">${pane(s)}</div>`;
+  s.el.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { s.tab = b.dataset.tab; render(s); });
+  s.el.querySelector("[data-a=remove]").onclick = () => removeSensor(s);
+  s.el.querySelectorAll("[data-cmd]").forEach(b => b.onclick = () => send(s, JSON.parse(b.dataset.cmd)));
+  s.el.querySelectorAll("[data-ax]").forEach(b => b.onclick = () => { s.axes = s.axes || { X: 1, Y: 1, Z: 1 }; s.axes[b.dataset.ax] ^= 1; render(s); });
+  s.el.querySelectorAll("[data-dl]").forEach(b => b.onclick = () => download(s, b.dataset.dl));
+  drawCharts(s);
+}
+function updateProgress(s) {
+  const p = s.el.querySelector(".progress");
+  if (p) p.textContent = progressText(s);
+}
+function progressText(s) {
+  const k = Object.keys(s.bulk);
+  return k.length ? "receiving " + k.map(x => (KIND_SPEC[x] ? "spectrum " + KIND_SPEC[x] : "records") + " " + s.bulk[x].got + " B").join(", ") : "";
+}
+function pane(s) {
+  const v = s.rec[5] || {}, sy = s.rec[1] || {}, gp = s.rec[2], sh = s.rec[6], im = s.rec[7], a = s.adv;
+  const last = s.last ? s.last.toLocaleTimeString() : "–";
+  switch (s.tab) {
+  case "overview": return `
+    <div class="grid">
+      ${kv("RMS Z", fmt(v.rms_z_g !== undefined ? v.rms_z_g * 1000 : (a ? a.rms_g * 1000 : null), 0, "mg"))}
+      ${kv("Kurtosis", fmt(v.kurtosis !== undefined ? v.kurtosis : (a && a.kurt), 2))}
+      ${kv("Peak", fmt(v.peak_g !== undefined ? v.peak_g * 1000 : null, 0, "mg"))}
+      ${kv("Wheel flat", v.wheel_flat === undefined ? "–" : (v.wheel_flat ? "YES" : "no"))}
+      ${kv("Battery", fmt(sy.batt_mv, 0, "mV"))}
+      ${kv("SOC", fmt(sy.batt_soc_pct, 1, "%"))}
+      ${kv("Supercap", fmt(sy.supercap_v, 2, "V"))}
+      ${kv("Board temp", fmt(sy.temp_board_c, 1, "°C"))}
+    </div>
+    <div class="row"><span class="note progress">${progressText(s)}</span></div>
+    <div class="row">
+      <button data-cmd="[2,60,0]">Keep awake 60 s</button>
+      <button data-cmd="[2,88,2]">Keep awake 10 min</button>
+      <button data-cmd="[3]">Release</button>
+      <button data-cmd="[1]">Spectrum (main axis)</button>
+    </div>
+    <div class="note">Last data ${last}. Cycle time ${v.dtpt ? v.dtpt.toISOString().replace("T", " ").slice(0, 19) + " UTC" : "–"}${a ? `, adv: ${a.valid ? "valid" : "no signature"}, failed cycles ${a.fail}` : ""}</div>`;
+  case "vibration": return `
+    <h3>Signature (FPort 5)</h3>
+    <div class="grid">
+      ${kv("RMS X", fmt(v.rms_x_g && v.rms_x_g * 1000, 1, "mg"))}${kv("RMS Y", fmt(v.rms_y_g && v.rms_y_g * 1000, 1, "mg"))}
+      ${kv("RMS Z", fmt(v.rms_z_g && v.rms_z_g * 1000, 1, "mg"))}${kv("Peak", fmt(v.peak_g && v.peak_g * 1000, 0, "mg"))}
+      ${kv("Crest", fmt(v.crest, 1))}${kv("Kurtosis", fmt(v.kurtosis, 2))}${kv("Kurtosis max", fmt(v.kurtosis_max, 2))}
+      ${kv("Env. kurtosis", fmt(v.env_kurtosis, 2))}${kv("Peak freq", fmt(v.peak_freq_hz, 1, "Hz"))}
+      ${kv("Peak amp", fmt(v.peak_amp_g && v.peak_amp_g * 1000, 1, "mg"))}${kv("BPFO", fmt(v.env_bpfo_g && v.env_bpfo_g * 1000, 2, "mg"))}
+      ${kv("BPFI", fmt(v.env_bpfi_g && v.env_bpfi_g * 1000, 2, "mg"))}${kv("Flat index", fmt(v.flat_index, 2))}
+      ${kv("Segments", fmt(v.segments, 0))}${kv("Speed used", v.speed_used === undefined ? "–" : (v.speed_used ? "yes" : "no"))}
+    </div>
+    <h3>Band spectrum (FPort 8, dB re 1 g)</h3><canvas id="bands"></canvas>
+    <h3>Shock (FPort 6)</h3>
+    <div class="grid">${sh ? kv("High-g peak", fmt(sh.hi_peak_g, 2, "g")) + kv("Shocks", fmt(sh.shocks, 0)) + kv("Samples", fmt(sh.hi_samples, 0)) : kv("H3LIS331", "–")}</div>
+    <h3>IMU (FPort 7)</h3>
+    <div class="grid">${im ? kv("Acc X", fmt(im.acc_x_g, 3, "g")) + kv("Acc Y", fmt(im.acc_y_g, 3, "g")) + kv("Acc Z", fmt(im.acc_z_g, 3, "g")) +
+      kv("Gyro peak", fmt(im.gyro_peak_dps, 1, "dps")) + kv("IMU temp", fmt(im.imu_temp_c, 1, "°C")) : kv("ISM330", "–")}</div>`;
+  case "spectrum": {
+    const ax = s.axes || { X: 1, Y: 1, Z: 1 };
+    return `<h3>Raw spectrum (2048 bins, 0.98 Hz, amplitude)</h3>
+    <div class="row legend">${["X", "Y", "Z"].map(k => `<button data-ax="${k}" style="color:var(--${k.toLowerCase()});opacity:${ax[k] ? 1 : .4}">${k}${s.spec[k] ? "" : " (none)"}</button>`).join("")}
+      <span class="note progress">${progressText(s)}</span></div>
+    <canvas id="spec" style="height:280px"></canvas>
+    <div class="row"><button data-dl="spectrum">Download CSV</button><button data-cmd="[1,0]">Get X</button><button data-cmd="[1,1]">Get Y</button><button data-cmd="[1,2]">Get Z</button></div>`;
+  }
+  case "trend": return `<h3>RMS Z per cycle (mg)</h3><canvas id="tr1"></canvas><h3>Kurtosis per cycle</h3><canvas id="tr2"></canvas>
+    <h3>Battery (mV)</h3><canvas id="tr3"></canvas><div class="row"><button data-dl="history">Download CSV</button></div>`;
+  case "system": {
+    const sens = sy.sensors ? Object.entries(sy.sensors).map(([k, on]) => `${on ? "✔" : "✘"} ${k}`).join(" · ") : "–";
+    return `<h3>System (FPort 1)</h3><div class="grid">
+      ${kv("Firmware", sy.fw_ver || "–")}${kv("Wake", sy.wake || "–")}${kv("Battery", fmt(sy.batt_mv, 0, "mV"))}
+      ${kv("SOC", fmt(sy.batt_soc_pct, 1, "%"))}${kv("Used", fmt(sy.batt_used_mah, 0, "mAh"))}${kv("Supercap", fmt(sy.supercap_v, 2, "V"))}
+      ${kv("Board temp", fmt(sy.temp_board_c, 2, "°C"))}${kv("Failed cycles", fmt(sy.fail_cnt || 0, 0))}
+      ${kv("GPS fix", sy.gps_fix === undefined ? "–" : (sy.gps_fix ? "yes" : "no"))}${kv("Time valid", sy.time_valid === undefined ? "–" : (sy.time_valid ? "yes" : "no"))}
+      ${kv("Ext RTC", sy.ext_rtc_ok === undefined ? "–" : (sy.ext_rtc_ok ? "ok" : "fault"))}
+      ${kv("LoRa RSSI", fmt(sy.link_rssi_dbm, 0, "dBm"))}${kv("LoRa SNR", fmt(sy.link_snr_db, 0, "dB"))}
+      ${kv("LoRa DR", fmt(sy.link_dr, 0))}${kv("TX power", fmt(sy.link_txp_dbm, 0, "dBm"))}${kv("Tries", fmt(sy.link_tries, 0))}</div>
+      <h3>Sensors</h3><div class="note">${sens}</div>
+      <h3>GPS (FPort 2)</h3><div class="grid">${gp ? kv("Lat", fmt(gp.latitude, 6)) + kv("Lon", fmt(gp.longitude, 6)) +
+        kv("Alt", fmt(gp.altitude_m, 0, "m")) + kv("Speed", fmt(gp.speed_kmh, 1, "km/h")) + kv("Sats", fmt(gp.sats, 0)) + kv("HDOP", fmt(gp.hdop, 1))
+        : kv("Fix", "none this cycle")}</div>`;
+  }
+  case "log": return `<div class="log">${s.log.join("\n") || "–"}</div>
+    <h3>Last decoded records</h3><div class="log">${Object.values(s.rec).map(r => JSON.stringify(r)).join("\n\n") || "–"}</div>`;
+  }
+  return "";
+}
+function drawCharts(s) {
+  const c = id => s.el.querySelector("#" + id);
+  if (s.tab === "vibration" && c("bands")) {
+    const b = s.rec[8];
+    barChart(c("bands"), b ? b.band_db : [], b ? b.band_lo_hz.map(f => f < 100 ? f.toFixed(0) : (f / 1000).toFixed(1) + "k") : [], css("--accent"));
+  }
+  if (s.tab === "spectrum" && c("spec")) {
+    const ax = s.axes || { X: 1, Y: 1, Z: 1 }, series = [];
+    for (const k of ["X", "Y", "Z"]) {
+      const sp = s.spec[k]; if (!sp || !ax[k]) continue;
+      const pts = []; for (let i = 5; i < sp.length; i++) pts.push([i * BIN_HZ, 20 * Math.log10(Math.max(sp[i], 1e-7))]);
+      series.push({ color: css("--" + k.toLowerCase()), pts });
+    }
+    lineChart(c("spec"), series, { x0: 5, x1: 2000, logX: true, xl: v => v >= 1000 ? (v / 1000) + "k" : v, yl: v => v.toFixed(0) + " dB" });
+  }
+  if (s.tab === "trend") {
+    const h = s.hist, t0 = h.length ? +h[0].t : 0, t1 = h.length ? Math.max(+h[h.length - 1].t, t0 + 1) : 1;
+    const ser = (key, mul, color) => [{ color, pts: h.filter(p => p[key] !== undefined).map(p => [+p.t, p[key] * mul]) }];
+    const o = { x0: t0, x1: t1, xl: v => new Date(v).toLocaleTimeString().slice(0, 5), yl: v => v.toFixed(1) };
+    if (c("tr1")) lineChart(c("tr1"), ser("rms", 1000, css("--z")), o);
+    if (c("tr2")) lineChart(c("tr2"), ser("kurt", 1, css("--accent")), o);
+    if (c("tr3")) lineChart(c("tr3"), ser("batt", 1, css("--ok")), o);
+  }
+}
+function download(s, what) {
+  let csv = "";
+  if (what === "spectrum") {
+    csv = "freq_hz,x_g,y_g,z_g\n";
+    for (let i = 0; i < 2048; i++) csv += [(i * BIN_HZ).toFixed(4), ...["X", "Y", "Z"].map(k => s.spec[k] ? s.spec[k][i] : "")].join(",") + "\n";
+  } else {
+    csv = "time,rms_z_g,kurtosis,peak_g,batt_mv,soc_pct,temp_c,health\n" +
+      s.hist.map(p => [new Date(p.t).toISOString(), p.rms, p.kurt, p.peak, p.batt, p.soc, p.temp, p.health].join(",")).join("\n");
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = `${s.name}_${what}_${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.csv`;
+  a.click();
+}
+function removeSensor(s) {
+  s.removed = true; clearTimeout(s.retryTimer);
+  try { s.device.gatt.disconnect(); } catch (e) {}
+  sensors.delete(s.id); s.el.remove();
+}
+
+/* ---- start ------------------------------------------------------------- */
+const support = $("#support");
+if (!navigator.bluetooth) {
+  support.innerHTML = `<span class="err">This browser has no Web Bluetooth.</span> On iPhone open this page in <b>Bluefy</b>; on Android / PC use Chrome.`;
+  $("#add").disabled = true;
+} else {
+  support.textContent = "Sensors advertise as wheel_sns. Keep this page open; it reconnects when a sensor wakes up and receives every cycle automatically.";
+  $("#add").onclick = async () => {
+    try {
+      const d = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: "wheel_sns" }], optionalServices: [SVC] });
+      addSensor(d);
+    } catch (e) { if (e.name !== "NotFoundError") support.textContent = "Add failed: " + e.message; }
+  };
+  if (navigator.bluetooth.getDevices) navigator.bluetooth.getDevices().then(ds => ds.forEach(addSensor)).catch(() => {});
+}
+addEventListener("resize", () => sensors.forEach(s => drawCharts(s)));
+</script>
+</body>
+</html>
