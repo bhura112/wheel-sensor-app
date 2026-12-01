@@ -185,14 +185,20 @@ function log(s, msg) {
   if (s.log.length > 200) s.log.pop();
 }
 
+/* a GATT step that may hang (sensor asleep / out of range): give up after ms */
+function withTimeout(p, ms, what) {
+  return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(what + " timed out")), ms))]);
+}
 async function connect(s) {
   if (s.connecting || s.connected) return;
   s.connecting = true; render(s);
   try {
-    const server = await s.device.gatt.connect();
+    log(s, "connecting …");
+    const server = await withTimeout(s.device.gatt.connect(), 12000, "connect");
+    log(s, "GATT connected, reading services");
     if (s.device.name) s.name = s.device.name;
-    const svc = await server.getPrimaryService(SVC);
-    const chars = await svc.getCharacteristics();
+    const svc = await withTimeout(server.getPrimaryService(SVC), 10000, "service discovery");
+    const chars = await withTimeout(svc.getCharacteristics(), 10000, "characteristics");
     for (const c of chars) {
       const p = c.properties;
       if (p.write || p.writeWithoutResponse) s.ctrl = c;
@@ -201,14 +207,15 @@ async function connect(s) {
     }
     s.data.addEventListener("characteristicvaluechanged", e => onData(s, new Uint8Array(e.target.value.buffer)));
     s.status.addEventListener("characteristicvaluechanged", e => onStatus(s, new Uint8Array(e.target.value.buffer)));
-    await s.status.startNotifications();
-    onStatus(s, new Uint8Array((await s.status.readValue()).buffer));
+    await withTimeout(s.status.startNotifications(), 8000, "status notify");
+    onStatus(s, new Uint8Array((await withTimeout(s.status.readValue(), 8000, "status read")).buffer));
     s.bulk = {};
-    await s.data.startNotifications();             // the sensor now pushes records + spectra by itself
+    await withTimeout(s.data.startNotifications(), 8000, "data notify");   // sensor now pushes by itself
     s.connected = true; s.retries = 0;
     log(s, "connected, waiting for the cycle data");
   } catch (e) {
     log(s, "connect failed: " + e.message);
+    try { s.device.gatt.disconnect(); } catch (x) {}   // cancel a hanging attempt before retrying
     retry(s);
   } finally { s.connecting = false; render(s); }
 }
