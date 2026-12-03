@@ -254,15 +254,40 @@ function onData(s, b) {
   else if (KIND_SPEC[kind]) s.spec[KIND_SPEC[kind]] = new Float32Array(blob.buffer.slice(0));
   s.last = new Date(); render(s);
 }
+function trendKeys(s) {
+  const set = new Set();
+  for (const p of s.hist) for (const k in (p.vals || {})) set.add(k);
+  return [...set].sort();
+}
+function trendKey(s) {
+  if (!s.trKey) { try { s.trKey = localStorage.getItem("trKey") || "supercap_v"; } catch (e) { s.trKey = "supercap_v"; } }
+  const ks = trendKeys(s);
+  return ks.includes(s.trKey) ? s.trKey : (ks.includes("supercap_v") ? "supercap_v" : (ks[0] || s.trKey));
+}
+
+function ts(d) {
+  if (!(d instanceof Date) || isNaN(d)) return "–";
+  const t = d.toISOString().replace("T", " ").slice(0, 19);
+  return d.getUTCFullYear() < 2025 ? t + " (clock not set)" : t + " UTC";
+}
+
 function onRecords(s, b) {
   let o = 0; const ports = [];
+  if (s.rec[2]) s.prevGps = s.rec[2];   /* keep the last fix, shown as older when this cycle has none */
+  delete s.rec[2];
   while (o + 2 <= b.length) {
     const port = b[o], len = b[o + 1];
     if (o + 2 + len > b.length) break;
     s.rec[port] = decode(port, b.slice(o + 2, o + 2 + len)); ports.push(port); o += 2 + len;
   }
   const v = s.rec[5] || {}, sy = s.rec[1] || {};
-  s.hist.push({ t: v.dtpt || new Date(), rms: v.rms_z_g, kurt: v.kurtosis, peak: v.peak_g,
+  const vals = {};                       /* every numeric field of this cycle, for the custom chart */
+  for (const port of ports) {
+    for (const [k, x] of Object.entries(s.rec[port] || {})) {
+      if (typeof x === "number" && isFinite(x)) vals[k in vals ? `${k} (p${port})` : k] = x;
+    }
+  }
+  s.hist.push({ t: (v.dtpt && v.dtpt.getUTCFullYear() >= 2025) ? v.dtpt : new Date(), vals, rms: v.rms_z_g, kurt: v.kurtosis, peak: v.peak_g,
                 batt: sy.batt_mv, soc: sy.batt_soc_pct, temp: sy.temp_board_c, health: v.health });
   if (s.hist.length > 500) s.hist.shift();
   log(s, "cycle records: FPorts " + ports.join(", "));
@@ -341,6 +366,8 @@ function render(s, light) {
   s.el.querySelectorAll("[data-cmd]").forEach(b => b.onclick = () => send(s, JSON.parse(b.dataset.cmd)));
   s.el.querySelectorAll("[data-ax]").forEach(b => b.onclick = () => { s.axes = s.axes || { X: 1, Y: 1, Z: 1 }; s.axes[b.dataset.ax] ^= 1; render(s); });
   s.el.querySelectorAll("[data-dl]").forEach(b => b.onclick = () => download(s, b.dataset.dl));
+  const trsel = s.el.querySelector("#trsel");
+  if (trsel) trsel.onchange = () => { s.trKey = trsel.value; try { localStorage.setItem("trKey", s.trKey); } catch (e) {} render(s); };
   drawCharts(s);
 }
 function updateProgress(s) {
@@ -373,7 +400,7 @@ function pane(s) {
       <button data-cmd="[3]">Release</button>
       <button data-cmd="[1]">Spectrum (main axis)</button>
     </div>
-    <div class="note">Last data ${last}. Cycle time ${v.dtpt ? v.dtpt.toISOString().replace("T", " ").slice(0, 19) + " UTC" : "–"}${a ? `, adv: ${a.valid ? "valid" : "no signature"}, failed cycles ${a.fail}` : ""}</div>`;
+    <div class="note">Last data ${last}. Cycle time ${ts(v.dtpt)}${a ? `, adv: ${a.valid ? "valid" : "no signature"}, failed cycles ${a.fail}` : ""}</div>`;
   case "vibration": return `
     <h3>Signature (FPort 5)</h3>
     <div class="grid">
@@ -400,11 +427,15 @@ function pane(s) {
     <div class="row"><button data-dl="spectrum">Download CSV</button><button data-cmd="[1,0]">Get X</button><button data-cmd="[1,1]">Get Y</button><button data-cmd="[1,2]">Get Z</button></div>`;
   }
   case "trend": return `<h3>RMS Z per cycle (mg)</h3><canvas id="tr1"></canvas><h3>Kurtosis per cycle</h3><canvas id="tr2"></canvas>
-    <h3>Battery (mV)</h3><canvas id="tr3"></canvas><div class="row"><button data-dl="history">Download CSV</button></div>`;
+    <h3>Battery (mV)</h3><canvas id="tr3"></canvas>
+    <h3>Any value <select id="trsel">${trendKeys(s).map(k => `<option${k === trendKey(s) ? " selected" : ""}>${esc(k)}</option>`).join("")}</select></h3>
+    <canvas id="tr4"></canvas><div class="row"><button data-dl="history">Download CSV</button></div>`;
   case "system": {
-    const sens = sy.sensors ? Object.entries(sy.sensors).map(([k, on]) => `${on ? "✔" : "✘"} ${k}`).join(" · ") : "–";
+    const sens = sy.sensors ? Object.entries(sy.sensors).map(([k, on]) => k === "clock_fixed"
+      ? (on ? "⚠ clocks restored (debugger)" : "✔ clocks") : `${on ? "✔" : "✘"} ${k}`).join(" · ") : "–";
+    const og = !gp && s.prevGps;
     return `<h3>System (FPort 1)</h3><div class="grid">
-      ${kv("Firmware", sy.fw_ver || "–")}${kv("Wake", sy.wake || "–")}${kv("Battery", fmt(sy.batt_mv, 0, "mV"))}
+      ${kv("Cycle time (dtpt)", ts(sy.dtpt))}${kv("Firmware", sy.fw_ver || "–")}${kv("Wake", sy.wake || "–")}${kv("Battery", fmt(sy.batt_mv, 0, "mV"))}
       ${kv("SOC", fmt(sy.batt_soc_pct, 1, "%"))}${kv("Used", fmt(sy.batt_used_mah, 0, "mAh"))}${kv("Supercap", fmt(sy.supercap_v, 2, "V"))}
       ${kv("Board temp", fmt(sy.temp_board_c, 2, "°C"))}${kv("Failed cycles", fmt(sy.fail_cnt || 0, 0))}
       ${kv("GPS fix", sy.gps_fix === undefined ? "–" : (sy.gps_fix ? "yes" : "no"))}${kv("Time valid", sy.time_valid === undefined ? "–" : (sy.time_valid ? "yes" : "no"))}
@@ -412,9 +443,10 @@ function pane(s) {
       ${kv("LoRa RSSI", fmt(sy.link_rssi_dbm, 0, "dBm"))}${kv("LoRa SNR", fmt(sy.link_snr_db, 0, "dB"))}
       ${kv("LoRa DR", fmt(sy.link_dr, 0))}${kv("TX power", fmt(sy.link_txp_dbm, 0, "dBm"))}${kv("Tries", fmt(sy.link_tries, 0))}</div>
       <h3>Sensors</h3><div class="note">${sens}</div>
-      <h3>GPS (FPort 2)</h3><div class="grid">${gp ? kv("Lat", fmt(gp.latitude, 6)) + kv("Lon", fmt(gp.longitude, 6)) +
-        kv("Alt", fmt(gp.altitude_m, 0, "m")) + kv("Speed", fmt(gp.speed_kmh, 1, "km/h")) + kv("Sats", fmt(gp.sats, 0)) + kv("HDOP", fmt(gp.hdop, 1))
-        : kv("Fix", "none this cycle")}</div>`;
+      <h3>GPS (FPort 2)${og ? " – no fix this cycle, last fix below" : ""}</h3><div class="grid">${(gp || og) ? ((g) => kv("Fix time (dtft)", ts(g.dtft)) + kv("Sent (dtpt)", ts(g.dtpt)) +
+        kv("Lat", fmt(g.latitude, 6)) + kv("Lon", fmt(g.longitude, 6)) +
+        kv("Alt", fmt(g.altitude_m, 0, "m")) + kv("Speed", fmt(g.speed_kmh, 1, "km/h")) + kv("Sats", fmt(g.sats, 0)) + kv("HDOP", fmt(g.hdop, 1)))(gp || og)
+        : kv("Fix", "none yet")}</div>`;
   }
   case "log": return `<div class="log">${s.log.join("\n") || "–"}</div>
     <h3>Last decoded records</h3><div class="log">${Object.values(s.rec).map(r => JSON.stringify(r)).join("\n\n") || "–"}</div>`;
@@ -443,6 +475,10 @@ function drawCharts(s) {
     if (c("tr1")) lineChart(c("tr1"), ser("rms", 1000, css("--z")), o);
     if (c("tr2")) lineChart(c("tr2"), ser("kurt", 1, css("--accent")), o);
     if (c("tr3")) lineChart(c("tr3"), ser("batt", 1, css("--ok")), o);
+    const k = trendKey(s), pts = h.filter(p => p.vals && p.vals[k] !== undefined).map(p => [+p.t, p.vals[k]]);
+    const span = pts.length ? Math.max(...pts.map(q => Math.abs(q[1]))) : 1;
+    if (c("tr4")) lineChart(c("tr4"), [{ color: css("--y"), pts }],
+      { ...o, yl: v => v.toFixed(span >= 100 ? 0 : span >= 10 ? 1 : span >= 1 ? 2 : 4) });
   }
 }
 function download(s, what) {
@@ -451,8 +487,9 @@ function download(s, what) {
     csv = "freq_hz,x_g,y_g,z_g\n";
     for (let i = 0; i < 2048; i++) csv += [(i * BIN_HZ).toFixed(4), ...["X", "Y", "Z"].map(k => s.spec[k] ? s.spec[k][i] : "")].join(",") + "\n";
   } else {
-    csv = "time,rms_z_g,kurtosis,peak_g,batt_mv,soc_pct,temp_c,health\n" +
-      s.hist.map(p => [new Date(p.t).toISOString(), p.rms, p.kurt, p.peak, p.batt, p.soc, p.temp, p.health].join(",")).join("\n");
+    const keys = trendKeys(s);
+    csv = ["time", "health", ...keys].join(",") + "\n" +
+      s.hist.map(p => [new Date(p.t).toISOString(), p.health || "", ...keys.map(k => p.vals && p.vals[k] !== undefined ? p.vals[k] : "")].join(",")).join("\n");
   }
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
